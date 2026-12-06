@@ -114,6 +114,18 @@ class AudioSystem:
             logger.warning("Failed to detect microphone source")
             return None
 
+    @staticmethod
+    def _default_sink_monitor() -> str:
+        """PulseAudio/PipeWire source name of the default output's monitor."""
+        try:
+            r = subprocess.run(['pactl', 'get-default-sink'], capture_output=True, text=True, timeout=2)
+            sink = r.stdout.strip()
+            if r.returncode == 0 and sink:
+                return f"{sink}.monitor"
+        except (subprocess.TimeoutExpired, FileNotFoundError):
+            pass
+        return '@DEFAULT_MONITOR@'
+
     def build_ffmpeg_audio_args(self, include_microphone: bool = False) -> List[str]:
         """Build FFmpeg audio input arguments.
 
@@ -127,19 +139,21 @@ class AudioSystem:
             logger.warning("No audio backend available - video will have no audio")
             return []
 
-        args = []
+        # System audio = the default output's monitor (what the speakers play). Resolved per recording so it
+        # follows output switches. (ALSA/pulse "default" is the default *microphone*, not the speakers.)
+        # fragment_size: PipeWire's default pulse fragment is huge, so audio arrives in big late chunks and
+        # FFmpeg drops video frames to stay in sync (multi-second freezes). 3840 B = 20 ms of 48 kHz s16 stereo.
+        pulse_in = ['-thread_queue_size', '512', '-f', 'pulse', '-fragment_size', '3840', '-i']
+        monitor = self._default_sink_monitor()
+        args = [*pulse_in, monitor]
 
         if include_microphone and self.microphone:
             # System audio + microphone with mixing
             args.extend([
-                '-f', 'alsa', '-i', 'default',
-                '-f', 'alsa', '-i', self.microphone,
+                *pulse_in, 'default',  # default source = microphone
                 '-filter_complex', '[1:a][2:a]amix=inputs=2:duration=first[a]',
                 '-map', '0:v', '-map', '[a]',
             ])
-        else:
-            # System audio only (ALSA for PipeWire compatibility)
-            args.extend(['-f', 'alsa', '-i', 'default'])
 
         args.extend(['-c:a', 'aac'])
 

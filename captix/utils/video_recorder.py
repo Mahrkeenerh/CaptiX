@@ -81,10 +81,20 @@ class FFmpegRecorder:
                 capture_output=True, text=True, timeout=5
             )
             if 'h264_vaapi' in result.stdout:
-                logger.info("Using VAAPI hardware encoder")
-                return 'h264_vaapi'
-        except Exception:
-            pass
+                # Verify VAAPI actually works
+                test = subprocess.run(
+                    ['ffmpeg', '-hide_banner', '-f', 'lavfi', '-i', 'color=c=black:s=256x256:d=0.1',
+                     '-vaapi_device', '/dev/dri/renderD128', '-c:v', 'h264_vaapi',
+                     '-vf', 'format=nv12,hwupload', '-f', 'null', '-'],
+                    capture_output=True, timeout=10
+                )
+                if test.returncode == 0:
+                    logger.info("Using VAAPI hardware encoder")
+                    return 'h264_vaapi'
+                else:
+                    logger.debug(f"VAAPI test encode failed: {test.stderr.decode()[:200]}")
+        except Exception as e:
+            logger.debug(f"VAAPI check failed: {e}")
 
         logger.info("Using software encoder (libx264)")
         return None
@@ -353,13 +363,15 @@ class FFmpegRecorder:
         Returns:
             FFmpeg command as list
         """
-        # Video input
+        # Video input (use the current X display, it isn't always :0)
+        display = os.environ.get('DISPLAY', ':0')
         cmd = [
             'ffmpeg', '-y',
             '-video_size', f'{width}x{height}',
             '-framerate', str(fps),
+            '-thread_queue_size', '512',
             '-f', 'x11grab',
-            '-i', f':0.0+{x},{y}',
+            '-i', f'{display}+{x},{y}',
         ]
 
         # Audio input
@@ -372,7 +384,7 @@ class FFmpegRecorder:
         elif self._hw_encoder == 'h264_vaapi':
             cmd.extend(['-vaapi_device', '/dev/dri/renderD128', '-c:v', 'h264_vaapi'])
         else:
-            cmd.extend(['-c:v', 'libx264', '-preset', 'ultrafast'])
+            cmd.extend(['-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p'])
 
         # Output
         cmd.append(output_file)
