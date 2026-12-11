@@ -43,6 +43,82 @@ Window = ctypes.c_ulong
 Pixmap = ctypes.c_ulong
 
 
+class _XImage(ctypes.Structure):
+    """Leading fields of Xlib's XImage struct (enough to read the pixel buffer)."""
+
+    _fields_ = [
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("xoffset", ctypes.c_int),
+        ("format", ctypes.c_int),
+        ("data", ctypes.c_void_p),
+        ("byte_order", ctypes.c_int),
+        ("bitmap_unit", ctypes.c_int),
+        ("bitmap_bit_order", ctypes.c_int),
+        ("bitmap_pad", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("bytes_per_line", ctypes.c_int),
+        ("bits_per_pixel", ctypes.c_int),
+    ]
+
+
+class FastScreenGrabber:
+    """Native XGetImage via libX11/ctypes.
+
+    python-xlib's get_image parses the reply in pure Python, which takes seconds
+    for a large multi-monitor root window; libX11 does the same in ~100 ms.
+    """
+
+    _ZPIXMAP = 2
+    _LSB_FIRST = 0
+
+    def __init__(self):
+        x11_path = ctypes.util.find_library("X11")
+        if not x11_path:
+            raise Exception("No X11 library found.")
+        self.xlib = ctypes.cdll.LoadLibrary(x11_path)
+
+        self.xlib.XOpenDisplay.restype = ctypes.c_void_p
+        self.xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        self.xlib.XDefaultRootWindow.restype = ctypes.c_ulong
+        self.xlib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        self.xlib.XGetImage.restype = ctypes.POINTER(_XImage)
+        self.xlib.XGetImage.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+            ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_int,
+        ]
+        self.xlib.XDestroyImage.argtypes = [ctypes.POINTER(_XImage)]
+        self.xlib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+        self.display = self.xlib.XOpenDisplay(None)
+        if not self.display:
+            raise Exception("Could not open X display")
+        self.root = self.xlib.XDefaultRootWindow(self.display)
+
+    def grab(self, x: int, y: int, width: int, height: int) -> Optional[Image.Image]:
+        """Grab a root-window area as an RGB PIL image, or None if unsupported."""
+        ximage = self.xlib.XGetImage(
+            self.display, self.root, x, y, width, height, 0xFFFFFFFF, self._ZPIXMAP
+        )
+        if not ximage:
+            return None
+        try:
+            img = ximage.contents
+            if img.bits_per_pixel != 32 or img.byte_order != self._LSB_FIRST:
+                return None
+            data = ctypes.string_at(img.data, img.bytes_per_line * img.height)
+            return Image.frombuffer(
+                "RGB", (img.width, img.height), data, "raw", "BGRX", img.bytes_per_line, 1
+            )
+        finally:
+            self.xlib.XDestroyImage(ximage)
+
+    def close(self):
+        if self.display:
+            self.xlib.XCloseDisplay(self.display)
+            self.display = None
+
+
 class XComposite:
     """XComposite extension interface for pure window content capture."""
 
@@ -314,6 +390,13 @@ class ScreenCapture:
         self.screen = self.display.screen()
         self.root = self.screen.root
 
+        # Native libX11 grabber (python-xlib get_image is far too slow for big screens)
+        try:
+            self.fast_grabber = FastScreenGrabber()
+        except Exception as e:
+            logger.warning(f"Failed to initialize native screen grabber: {e}")
+            self.fast_grabber = None
+
         # Initialize XFixes cursor interface
         try:
             self.xfixes_cursor = XFixesCursor()
@@ -388,7 +471,19 @@ class ScreenCapture:
             PIL Image object or None if capture failed
         """
         try:
-            # Get the raw image data from X11
+            pil_image = None
+            if self.fast_grabber:
+                try:
+                    pil_image = self.fast_grabber.grab(x, y, width, height)
+                except Exception as e:
+                    logger.warning(f"Native screen grab failed, falling back to python-xlib: {e}")
+
+            if pil_image is not None:
+                if include_cursor:
+                    pil_image = self._add_cursor_to_image(pil_image, x, y)
+                return pil_image
+
+            # Fallback: python-xlib (slow for large areas)
             raw_image = self.root.get_image(x, y, width, height, X.ZPixmap, 0xffffffff)
             
             # Convert to PIL Image
@@ -1114,7 +1209,8 @@ class ScreenCapture:
 
         try:
             # Save to final destination
-            image.save(filepath, "PNG")
+            # compress_level=1: ~2.5x faster than the default 6 for ~20% larger files
+            image.save(filepath, "PNG", compress_level=1)
 
             # Get file size
             file_size = os.path.getsize(filepath)
@@ -1130,6 +1226,8 @@ class ScreenCapture:
     def cleanup(self):
         """Clean up X11 resources."""
         try:
+            if self.fast_grabber:
+                self.fast_grabber.close()
             if self.xfixes_cursor:
                 self.xfixes_cursor.close()
             if self.xcomposite:

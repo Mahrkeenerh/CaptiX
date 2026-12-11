@@ -63,10 +63,9 @@ captix --info                            # Display system info
 ### Interactive Controls
 
 When the overlay appears:
-- **Click window** - Capture/record that window
+- **Click window** - Capture/record that window (screenshot = visible pixels on screen, cropped to the window)
 - **Click desktop** - Capture/record full screen
 - **Drag** - Select custom area
-- **Right-click** - Toggle window preview (screenshot mode)
 - **Escape** - Cancel
 
 During video recording:

@@ -6,7 +6,7 @@ This module contains the PyQt6 implementation of the screenshot overlay.
 It provides an interactive full-screen overlay with:
 - Frozen background with window highlighting
 - Area selection with live preview magnifier
-- Window detection and pure content capture
+- Window detection; window clicks crop the frozen screen
 - Real-time dimension display and crosshair guides
 
 This module is imported and used by the captix.cli module.
@@ -21,9 +21,7 @@ import sys
 import os
 import logging
 import time
-import threading
-from typing import Optional, Dict
-from dataclasses import dataclass
+from typing import Optional
 from PyQt6.QtWidgets import QApplication, QWidget
 from PyQt6.QtCore import (
     Qt,
@@ -45,7 +43,7 @@ from PyQt6.QtGui import (
     QImage,
 )
 from PIL import Image
-from captix.utils.capture import ScreenCapture, list_visible_windows
+from captix.utils.capture import ScreenCapture
 from captix.utils.clipboard import copy_image_to_clipboard
 from captix.utils.window_detect import WindowDetector, WindowInfo
 from captix.utils.theme import CaptiXColors
@@ -77,10 +75,6 @@ class UIConstants:
     DRAG_THRESHOLD_PX = 5  # Min pixel movement to start drag
     WINDOW_DETECTION_MOVEMENT_PX = 10  # Min movement to trigger window detection
 
-    # Window size filters (pixels)
-    MIN_WINDOW_SIZE_CAPTURE = 200  # Minimum window size to capture
-    MIN_WINDOW_SIZE_SYSTEM = 50  # Below this is likely a system window
-
     # UI layout (pixels)
     DIMENSIONS_DISPLAY_PADDING = 6  # Padding around dimension text
     DIMENSIONS_DISPLAY_MARGIN = 10  # Margin from selection edge
@@ -91,42 +85,8 @@ class UIConstants:
     HEARTBEAT_UPDATE_INTERVAL_MS = 1000  # How often to update external watchdog
 
 
-@dataclass
-class CapturedWindow:
-    """Stores a captured window with its metadata at capture time."""
-
-    window_info: WindowInfo
-    image: Image.Image  # PIL Image of just this window (content-only, borders excluded)
-    qpixmap: Optional[QPixmap] = None  # Cached QPixmap for efficient rendering
-    geometry: QRect = None  # Position/size at capture time (content-only)
-    left_border: int = 0  # Left border size that was excluded
-    top_border: int = 0  # Top border size that was excluded
-
-    def __post_init__(self):
-        """Initialize geometry from actual captured image dimensions and border offsets."""
-        if self.geometry is None:
-            # Use the actual image dimensions (content-only, borders excluded)
-            content_width = self.image.width
-            content_height = self.image.height
-
-            # Adjust position using actual border offsets
-            # The content starts at window position + border offset
-            adjusted_x = self.window_info.x + self.left_border
-            adjusted_y = self.window_info.y + self.top_border
-
-            self.geometry = QRect(
-                adjusted_x,
-                adjusted_y,
-                content_width,
-                content_height,
-            )
-
-
 class ScreenshotOverlay(QWidget):
     """Full-screen transparent overlay for screenshot selection."""
-
-    # Signal emitted when captures are complete
-    captures_complete = pyqtSignal()
 
     # Signal emitted when recording area is selected (video mode)
     # Parameters: (x, y, width, height, is_fullscreen, window_id, track_window)
@@ -147,10 +107,7 @@ class ScreenshotOverlay(QWidget):
         self._overlay_opacity: float = 0.0  # Start with no opacity
         self.fade_animation: Optional[QPropertyAnimation] = None
 
-        # Enhanced capture system
-        self.captured_windows: Dict[
-            int, CapturedWindow
-        ] = {}  # window_id -> captured content
+        # PIL version of the frozen screen, used for area and window cropping
         self.frozen_full_image: Optional[Image.Image] = (
             None  # PIL version for area cutting
         )
@@ -179,11 +136,6 @@ class ScreenshotOverlay(QWidget):
         # Crosshair guideline state (QoL Feature)
         self.last_crosshair_pos: tuple = (-1, -1)  # Track last crosshair position
 
-        # Window preview mode toggle (Right-click feature)
-        self.is_preview_mode_enabled: bool = (
-            False  # Default to False - only show border highlight
-        )
-
         # Magnifier widget state
         self.magnifier: Optional[MagnifierWidget] = None
 
@@ -204,35 +156,8 @@ class ScreenshotOverlay(QWidget):
         self.setup_animation()
         self.setup_magnifier()
 
-        # Defer screen captures - will be done after window is shown
+        # Frozen screen is captured in showEvent, once the overlay is visible
         self._captures_complete = False
-        self._capture_lock = threading.Lock()
-
-        # Thread Safety Design:
-        # =====================
-        # This overlay uses a read-after-initialization pattern for thread safety:
-        #
-        # 1. INITIALIZATION PHASE (background thread, protected by lock):
-        #    - Background thread captures windows and populates captured_windows dict
-        #    - All writes are protected by _capture_lock
-        #    - Sets _captures_complete = True when done
-        #    - Emits captures_complete signal to notify main thread
-        #
-        # 2. OPERATIONAL PHASE (main thread, no lock needed):
-        #    - Main thread receives captures_complete signal
-        #    - After signal, captured_windows becomes effectively read-only
-        #    - No more writes from background thread
-        #    - Main thread reads captured_windows without locks (safe after signal)
-        #    - Python's GIL + signal/slot mechanism provides happens-before guarantee
-        #
-        # 3. CLEANUP PHASE (main thread, protected by lock):
-        #    - captured_windows.clear() is protected by lock (defensive)
-        #
-        # This pattern avoids lock contention on every paint event while maintaining
-        # thread safety. The lock is only needed during initialization and cleanup.
-
-        # Connect signal for thread-safe capture completion
-        self.captures_complete.connect(self._on_captures_complete)
 
     def setup_window(self):
         """Configure the overlay window properties."""
@@ -276,7 +201,7 @@ class ScreenshotOverlay(QWidget):
 
             if screen_image:
                 # Store the PIL version for area cutting
-                self.frozen_full_image = screen_image.copy()
+                self.frozen_full_image = screen_image
 
                 # Convert PIL Image to QPixmap for background display
                 # First convert PIL image to RGB if it's in RGBA mode
@@ -296,7 +221,7 @@ class ScreenshotOverlay(QWidget):
 
                 # Create QPixmap from image data
                 # QImage format: RGB888 for 24-bit RGB
-                qimage = QImage(image_bytes, width, height, QImage.Format.Format_RGB888)
+                qimage = QImage(image_bytes, width, height, width * 3, QImage.Format.Format_RGB888)
                 self.frozen_screen = QPixmap.fromImage(qimage)
 
                 logger.info(f"Frozen screen captured: {width}x{height}")
@@ -309,169 +234,6 @@ class ScreenshotOverlay(QWidget):
             logger.error(f"Error capturing frozen screen: {e}")
             self.frozen_screen = None
             self.frozen_full_image = None
-
-    def capture_all_windows(self):
-        """Capture all visible windows individually with workspace filtering."""
-        # Defensive check: prevent modifications after initialization complete
-        if self._captures_complete:
-            raise RuntimeError(
-                "Cannot capture windows after initialization complete. "
-                "This indicates a programming error - captures should only run during initialization."
-            )
-
-        try:
-            logger.info(
-                "Capturing visible windows with workspace and minimized filtering..."
-            )
-
-            # Get list of all visible windows
-            all_visible_windows = list_visible_windows()
-
-            # Apply workspace and minimized filtering
-            if hasattr(self, "window_detector") and self.window_detector:
-                filtered_windows = self.window_detector.filter_windows_for_capture(
-                    all_visible_windows
-                )
-            else:
-                # Fallback to basic filtering if no window detector available
-                filtered_windows = [
-                    w
-                    for w in all_visible_windows
-                    if not w.is_root and w.width >= UIConstants.MIN_WINDOW_SIZE_CAPTURE and w.height >= UIConstants.MIN_WINDOW_SIZE_CAPTURE
-                ]
-                logger.debug(
-                    f"Using basic filtering: {len(filtered_windows)} out of {len(all_visible_windows)} windows"
-                )
-
-            captured_count = 0
-            skipped_count = 0
-
-            for window_info in filtered_windows:
-                try:
-                    # Additional skip check for very small windows (system windows)
-                    if window_info.width < UIConstants.MIN_WINDOW_SIZE_SYSTEM and window_info.height < UIConstants.MIN_WINDOW_SIZE_SYSTEM:
-                        logger.debug(
-                            f"Skipping small window: {window_info.title} ({window_info.width}x{window_info.height})"
-                        )
-                        skipped_count += 1
-                        continue
-
-                    # Capture this window's pure content without cursor
-                    result = self.capture_system.capture_window_pure_content(
-                        window_info.window_id, include_cursor=False
-                    )
-
-                    if result:
-                        # Unpack the result tuple (image, left_border, top_border)
-                        window_image, left_border, top_border = result
-
-                        # Store the captured window with border information
-                        captured_window = CapturedWindow(
-                            window_info=window_info,
-                            image=window_image,
-                            left_border=left_border,
-                            top_border=top_border,
-                        )
-
-                        self.captured_windows[window_info.window_id] = captured_window
-                        captured_count += 1
-
-                        logger.debug(
-                            f"Captured window: {window_info.title} ({window_info.class_name}) "
-                            f"{window_info.width}x{window_info.height}"
-                        )
-                    else:
-                        logger.debug(f"Failed to capture window: {window_info.title}")
-                        skipped_count += 1
-
-                except Exception as e:
-                    logger.warning(f"Error capturing window {window_info.title}: {e}")
-                    skipped_count += 1
-                    continue
-
-            logger.info(
-                f"Window capture complete: {captured_count} captured, {skipped_count} skipped"
-            )
-
-        except Exception as e:
-            logger.error(f"Error capturing windows: {e}")
-            # Continue with empty captured windows dict - overlay will still work with basic highlighting
-
-    def get_window_qpixmap(self, window_id: int) -> Optional[QPixmap]:
-        """Get or create QPixmap for a captured window for efficient rendering."""
-        if window_id not in self.captured_windows:
-            return None
-
-        captured_window = self.captured_windows[window_id]
-
-        # Return cached QPixmap if available
-        if captured_window.qpixmap is not None:
-            return captured_window.qpixmap
-
-        # Convert PIL image to QPixmap and cache it
-        try:
-            pil_image = captured_window.image
-
-            # Handle alpha channel properly to avoid white borders
-            if pil_image.mode == "RGBA":
-                # Instead of white background, use transparent background
-                # or convert more carefully to preserve the original look
-
-                # Option 1: Convert RGBA directly to QImage to preserve alpha
-                width, height = pil_image.size
-                image_bytes = pil_image.tobytes()
-                bytes_per_line = width * 4  # 4 bytes per pixel for RGBA
-
-                qimage = QImage(
-                    image_bytes,
-                    width,
-                    height,
-                    bytes_per_line,
-                    QImage.Format.Format_RGBA8888,
-                )
-                qpixmap = QPixmap.fromImage(qimage)
-
-            elif pil_image.mode != "RGB":
-                # Convert other modes to RGB
-                pil_image = pil_image.convert("RGB")
-                width, height = pil_image.size
-                image_bytes = pil_image.tobytes()
-                bytes_per_line = width * 3  # 3 bytes per pixel for RGB
-
-                qimage = QImage(
-                    image_bytes,
-                    width,
-                    height,
-                    bytes_per_line,
-                    QImage.Format.Format_RGB888,
-                )
-                qpixmap = QPixmap.fromImage(qimage)
-            else:
-                # Already RGB format
-                width, height = pil_image.size
-                image_bytes = pil_image.tobytes()
-                bytes_per_line = width * 3  # 3 bytes per pixel for RGB
-
-                qimage = QImage(
-                    image_bytes,
-                    width,
-                    height,
-                    bytes_per_line,
-                    QImage.Format.Format_RGB888,
-                )
-                qpixmap = QPixmap.fromImage(qimage)
-
-            # Cache the QPixmap for future use
-            captured_window.qpixmap = qpixmap
-
-            logger.debug(
-                f"Created QPixmap for window {window_id}: {width}x{height} ({pil_image.mode})"
-            )
-            return qpixmap
-
-        except Exception as e:
-            logger.warning(f"Failed to convert window {window_id} to QPixmap: {e}")
-            return None
 
     def setup_geometry(self):
         """Prepare window for fullscreen mode."""
@@ -782,15 +544,6 @@ class ScreenshotOverlay(QWidget):
 
     def mouseReleaseEvent(self, event: QMouseEvent):
         """Handle mouse release events - complete click or end drag."""
-        # Handle right-click to toggle window preview mode
-        if event.button() == Qt.MouseButton.RightButton:
-            self.is_preview_mode_enabled = not self.is_preview_mode_enabled
-            logger.info(
-                f"Window preview mode toggled to: {'ON' if self.is_preview_mode_enabled else 'OFF'}"
-            )
-            self.update()  # Trigger a repaint to reflect the new state
-            return
-
         # Handle left-click events (existing logic)
         if event.button() == Qt.MouseButton.LeftButton and self.mouse_pressed:
             # Convert to global coordinates
@@ -856,48 +609,9 @@ class ScreenshotOverlay(QWidget):
                         True  # track window movement
                     )
                     self.close()
-                elif target_window_id in self.captured_windows:
-                    # Screenshot mode: use pre-captured window content
-                    captured_window = self.captured_windows[target_window_id]
-                    logger.debug(
-                        f"Window click detected on: {captured_window.window_info.title}"
-                    )
-
-                    if captured_window.image:
-                        # Screenshot mode: capture and save
-                        # Use pre-captured window content and existing save infrastructure
-                        try:
-                            filepath, file_size = self.capture_system.save_screenshot(
-                                captured_window.image, capture_type="win"
-                            )
-                            # Copy to clipboard
-                            if copy_image_to_clipboard(filepath):
-                                logger.info(
-                                    f"Window capture completed: {captured_window.window_info.title} ({file_size} bytes)"
-                                )
-                            else:
-                                logger.warning(
-                                    "Failed to copy window capture to clipboard"
-                                )
-                            # Show notification with sound
-                            try:
-                                notify_screenshot_saved(filepath, file_size)
-                            except Exception as e:
-                                logger.warning(f"Failed to show notification: {e}")
-                        except (OSError, IOError, PermissionError) as e:
-                            logger.error(f"Failed to save window capture for '{captured_window.window_info.title}': {e}")
-                        self.close()
-                    else:
-                        logger.warning(
-                            f"No image available for window: {captured_window.window_info.title}"
-                        )
-                        self.close()
                 else:
-                    logger.warning(
-                        f"Clicked window (ID: {target_window_id}) not found in captured windows"
-                    )
-                    # Fall back to desktop capture
-                    self._capture_desktop()
+                    # Screenshot mode: crop window content from the frozen screen
+                    self._capture_window_from_frozen(self.highlighted_window)
             else:
                 # No window clicked or desktop clicked - capture full desktop using frozen image
                 self._capture_desktop()
@@ -907,6 +621,49 @@ class ScreenshotOverlay(QWidget):
         except Exception as e:
             logger.error(f"Error in handle_single_click: {e}")
             self.close()
+
+    def _hide_immediately(self):
+        """Unmap the overlay right away so the user isn't left waiting on PNG save/clipboard."""
+        self.hide()
+        QApplication.processEvents()
+
+    def _capture_window_from_frozen(self, window_info: WindowInfo):
+        """Crop the window's content area (borders excluded) out of the frozen screen and save it."""
+        if not self.frozen_full_image:
+            logger.error("No frozen desktop image available for window capture")
+            return
+
+        content_rect = self._get_window_content_geometry(window_info)
+        img_w, img_h = self.frozen_full_image.size
+        left = max(0, content_rect.x())
+        top = max(0, content_rect.y())
+        right = min(img_w, content_rect.x() + content_rect.width())
+        bottom = min(img_h, content_rect.y() + content_rect.height())
+
+        if right <= left or bottom <= top:
+            logger.warning(f"Window '{window_info.title}' is off-screen - capturing full desktop")
+            self._capture_desktop()
+            return
+
+        try:
+            cropped_image = self.frozen_full_image.crop((left, top, right, bottom))
+            self._hide_immediately()
+            filepath, file_size = self.capture_system.save_screenshot(
+                cropped_image, capture_type="win"
+            )
+            if copy_image_to_clipboard(filepath):
+                logger.info(
+                    f"Window capture completed: {window_info.title} "
+                    f"{right - left}x{bottom - top} ({file_size} bytes)"
+                )
+            else:
+                logger.warning("Failed to copy window capture to clipboard")
+            try:
+                notify_screenshot_saved(filepath, file_size)
+            except Exception as e:
+                logger.warning(f"Failed to show notification: {e}")
+        except (OSError, IOError, PermissionError) as e:
+            logger.error(f"Failed to save window capture for '{window_info.title}': {e}")
 
     def _capture_desktop(self):
         """Helper method to capture desktop using frozen image."""
@@ -929,6 +686,7 @@ class ScreenshotOverlay(QWidget):
             if self.frozen_full_image:
                 # Use pre-captured desktop content and existing save infrastructure
                 try:
+                    self._hide_immediately()
                     filepath, file_size = self.capture_system.save_screenshot(
                         self.frozen_full_image, capture_type="full"
                     )
@@ -995,6 +753,7 @@ class ScreenshotOverlay(QWidget):
                             (left, top, right + 1, bottom + 1)
                         )
                         # Use existing save infrastructure
+                        self._hide_immediately()
                         filepath, file_size = self.capture_system.save_screenshot(
                             cropped_image, capture_type="area"
                         )
@@ -1038,10 +797,7 @@ class ScreenshotOverlay(QWidget):
         if self.selection_rect and self.is_dragging:
             return self.selection_rect
         elif self.highlighted_window and not self.highlighted_window.is_root and not self.is_dragging:
-            if self.highlighted_window.window_id in self.captured_windows:
-                window_geometry = self.captured_windows[self.highlighted_window.window_id].geometry
-            else:
-                window_geometry = self._get_window_content_geometry(self.highlighted_window)
+            window_geometry = self._get_window_content_geometry(self.highlighted_window)
             return window_geometry.intersected(self.rect())
         return None
 
@@ -1207,13 +963,7 @@ class ScreenshotOverlay(QWidget):
         if not window:
             return
 
-        # Use captured window geometry if available (content-only, borders excluded)
-        # Otherwise calculate content-only geometry immediately using border detection
-        if window.window_id in self.captured_windows:
-            original_window_rect = self.captured_windows[window.window_id].geometry
-        else:
-            # Calculate content-only geometry immediately using border detection
-            original_window_rect = self._get_window_content_geometry(window)
+        original_window_rect = self._get_window_content_geometry(window)
 
         # Calculate visible portion within screen bounds
         screen_rect = self.rect()
@@ -1222,37 +972,7 @@ class ScreenshotOverlay(QWidget):
         if visible_window_rect.isEmpty():
             return
 
-        # Conditional rendering based on preview mode
-        if self.is_preview_mode_enabled:
-            # Preview ON: Show full window content (bring-to-front effect)
-            # Try to show actual captured window content instead of gray overlay
-            window_pixmap = self.get_window_qpixmap(window.window_id)
-
-            if window_pixmap:
-                # Calculate which part of the captured image to show
-                # This prevents squishing when window is partially off-screen
-
-                # Calculate offset from window origin to visible area
-                offset_x = visible_window_rect.x() - original_window_rect.x()
-                offset_y = visible_window_rect.y() - original_window_rect.y()
-
-                # Create source rectangle (portion of captured image to display)
-                source_rect = QRect(
-                    offset_x,
-                    offset_y,
-                    visible_window_rect.width(),
-                    visible_window_rect.height(),
-                )
-
-                # Ensure source rectangle is within pixmap bounds
-                source_rect = source_rect.intersected(window_pixmap.rect())
-
-                if not source_rect.isEmpty():
-                    # Draw only the visible portion - no squishing
-                    painter.drawPixmap(visible_window_rect, window_pixmap, source_rect)
-        # else: Preview OFF - don't draw window content, only border will be drawn below
-
-        # Always draw border for clarity (both modes)
+        # Draw border around the window content area
         pen = painter.pen()
         pen.setColor(CaptiXColors.THEME_BLUE)  # Blue border that stands out better
         pen.setWidth(UIConstants.HIGHLIGHT_BORDER_WIDTH)  # 2 pixel width for better visibility over any content
@@ -1261,7 +981,7 @@ class ScreenshotOverlay(QWidget):
         painter.drawRect(visible_window_rect)
 
         logger.debug(
-            f"Window {'content preview' if self.is_preview_mode_enabled else 'border highlight'} drawn: "
+            f"Window border highlight drawn: "
             f"{visible_window_rect.width()}x{visible_window_rect.height()} "
             f"at ({visible_window_rect.x()}, {visible_window_rect.y()}) - {window.title}"
         )
@@ -1434,13 +1154,7 @@ class ScreenshotOverlay(QWidget):
 
                 # Trigger repaint to show frozen screen right away
                 self.update()
-                logger.info("[OVERLAY] Starting window captures in background")
-
-            # Capture windows in background thread (after full screenshot is done)
-            if not self._captures_complete:
-                capture_thread = threading.Thread(target=self._do_window_captures, daemon=True)
-                capture_thread.start()
-                logger.info("[OVERLAY] Started background window capture thread")
+            self._captures_complete = True
 
         # Start the fade-in animation now that the window is visible
         if self.fade_animation and self.fade_animation.state() != QPropertyAnimation.State.Running:
@@ -1450,42 +1164,6 @@ class ScreenshotOverlay(QWidget):
         show_time = time.perf_counter() - show_start
         logger.info(f"[OVERLAY] showEvent completed in {show_time*1000:.1f}ms - overlay ready for interaction")
 
-    def _do_window_captures(self):
-        """Perform window captures in background thread (full screenshot already done).
-
-        Thread Safety: This method runs in a background thread during initialization.
-        The lock protects all writes to captured_windows and _captures_complete.
-        After the lock is released and the signal is emitted, captured_windows
-        becomes effectively read-only, so main thread can read without locks.
-        """
-        try:
-            logger.info("[THREAD] Background window capture thread started")
-            thread_start = time.perf_counter()
-
-            with self._capture_lock:
-                # Full screenshot was already captured in showEvent
-                # Now capture individual windows
-                capture_start = time.perf_counter()
-                self.capture_all_windows()
-                capture_time = time.perf_counter() - capture_start
-                logger.info(f"[THREAD] Window captures completed in {capture_time*1000:.1f}ms")
-
-                self._captures_complete = True
-
-            # Signal completion (thread-safe)
-            # After this signal, main thread can safely read captured_windows without locks
-            self.captures_complete.emit()
-
-            total_time = time.perf_counter() - thread_start
-            logger.info(f"[THREAD] Background thread completed successfully in {total_time*1000:.1f}ms")
-        except Exception as e:
-            logger.error(f"Error in background window capture thread: {e}")
-
-    def _on_captures_complete(self):
-        """Handle capture completion in main thread."""
-        logger.info("Background captures complete, updating display")
-        self.update()  # Force repaint with captured content
-        
     def closeEvent(self, event):
         """Handle window close event."""
         logger.info("Overlay window closing")
@@ -1520,8 +1198,6 @@ class ScreenshotOverlay(QWidget):
 
         # Clean up enhanced capture data
         self.frozen_full_image = None
-        with self._capture_lock:
-            self.captured_windows.clear()
 
         # Clean up magnifier widget
         if self.magnifier:
