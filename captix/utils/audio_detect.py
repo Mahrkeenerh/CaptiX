@@ -126,6 +126,18 @@ class AudioSystem:
             pass
         return '@DEFAULT_MONITOR@'
 
+    @staticmethod
+    def _default_source() -> str:
+        """PulseAudio/PipeWire name of the default input (microphone), e.g. the EchoCancel mic."""
+        try:
+            r = subprocess.run(['pactl', 'get-default-source'], capture_output=True, text=True, timeout=2)
+            source = r.stdout.strip()
+            if r.returncode == 0 and source and not source.endswith('.monitor'):
+                return source
+        except (subprocess.TimeoutExpired, FileNotFoundError):
+            pass
+        return '@DEFAULT_SOURCE@'
+
     def build_ffmpeg_audio_args(self, include_microphone: bool = False) -> List[str]:
         """Build FFmpeg audio input arguments.
 
@@ -148,10 +160,13 @@ class AudioSystem:
         args = [*pulse_in, monitor]
 
         if include_microphone and self.microphone:
-            # System audio + microphone with mixing
+            # System audio + default microphone, resolved per recording so it follows the system default.
+            # normalize=0: amix otherwise halves both inputs.
+            mic = self._default_source()
+            logger.info(f"Recording microphone: {mic}")
             args.extend([
-                *pulse_in, 'default',  # default source = microphone
-                '-filter_complex', '[1:a][2:a]amix=inputs=2:duration=first[a]',
+                *pulse_in, mic,
+                '-filter_complex', '[1:a][2:a]amix=inputs=2:duration=first:normalize=0[a]',
                 '-map', '0:v', '-map', '[a]',
             ])
 

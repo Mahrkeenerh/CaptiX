@@ -160,7 +160,7 @@ def cmd_video_ui(args) -> int:
                 x, y, width, height,
                 output_file,
                 fps=30,
-                include_mic=False
+                include_mic=True
             )
 
             if not success:
